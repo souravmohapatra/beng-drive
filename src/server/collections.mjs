@@ -129,8 +129,14 @@ export function revokeCollection(db,id) {
     return summary(db,row(db,id));
   });
 }
+export function findAttempt(db, grantId, attemptId) {
+  if (typeof attemptId !== 'string' || !/^[A-Za-z0-9_-]{16,64}$/.test(attemptId)) fail(400, 'INVALID_INPUT');
+  return db.prepare('SELECT * FROM uploads WHERE grant_id=? AND attempt_id=?').get(grantId, attemptId);
+}
 export function reserveUpload(db, data) {
   if (!Number.isSafeInteger(data.fileLimit) || data.fileLimit < 1 || data.fileLimit > 100000) fail(400,'INVALID_INPUT');
+  const attemptId = data.attemptId ?? null;
+  if (attemptId !== null && (typeof attemptId !== 'string' || !/^[A-Za-z0-9_-]{16,64}$/.test(attemptId))) fail(400,'INVALID_INPUT');
   return immediate(db, () => {
     const c = row(db,data.collectionId);
     if (c.revoked_at || Date.parse(c.expires_at) <= Date.now()) fail(410,'COLLECTION_UNAVAILABLE');
@@ -140,8 +146,8 @@ export function reserveUpload(db, data) {
     const used = commitment(db,data.collectionId);
     if (used.completedBytes + used.reservedBytes + bytes > c.allowance || used.completedCount + used.reservedCount >= data.fileLimit) fail(409,'ALLOWANCE_CONFLICT');
     const timestamp = now();
-    db.prepare(`INSERT INTO uploads (id,collection_id,grant_id,original_name,storage_locator,declared_size,status,created_at,updated_at,upload_metadata,transfer_at) VALUES (?,?,?,?,?,?,'creating',?,?,?,?)`)
-      .run(data.id,data.collectionId,data.grantId,data.originalName,data.storageLocator,bytes,timestamp,timestamp,JSON.stringify(data.metadata ?? {filename:data.originalName}),timestamp);
+    db.prepare(`INSERT INTO uploads (id,collection_id,grant_id,original_name,storage_locator,declared_size,status,created_at,updated_at,upload_metadata,transfer_at,attempt_id) VALUES (?,?,?,?,?,?,'creating',?,?,?,?,?)`)
+      .run(data.id,data.collectionId,data.grantId,data.originalName,data.storageLocator,bytes,timestamp,timestamp,JSON.stringify(data.metadata ?? {filename:data.originalName}),timestamp,attemptId);
     return data.id;
   });
 }

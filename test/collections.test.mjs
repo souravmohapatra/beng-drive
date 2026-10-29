@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { request } from 'node:http';
 import { mkdtempSync, chmodSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -18,7 +19,7 @@ const future=()=>new Date(Date.now()+86400000).toISOString();
 function fixture() {
   const dir=mkdtempSync(join(tmpdir(),'bd-collections-'));
   chmodSync(dir,0o700);
-  return {dir,path:join(dir,'app.sqlite'),socket:join(dir,'admin.sock'),close(){rmSync(dir,{recursive:true,force:true});}};
+  return {dir,path:join(dir,'app.sqlite'),socket:join(dir,'admin.sock'),guest:join(mkdtempSync(join(dir,'guest-')),'guest.sock'),close(){rmSync(dir,{recursive:true,force:true});}};
 }
 function http(socket,path,{method='GET',headers={},body,chunks}={}) {
   return new Promise((resolve,reject)=>{
@@ -54,7 +55,7 @@ test('version1 migration preserves data, repeats, and refuses newer schema',()=>
 
 test('configured creation defaults and explicit overrides survive restart',async()=>{
   const f=fixture();
-  const env={NODE_ENV:'production',APP_MODE:'production',ADMIN_OWNER_LOGIN:owner,ADMIN_SOCKET_PATH:f.socket,
+  const env={NODE_ENV:'production',APP_MODE:'production',ADMIN_OWNER_LOGIN:owner,ADMIN_SOCKET_PATH:f.socket,GUEST_SOCKET_PATH:f.guest,
     DB_PATH:f.path,PUBLIC_ORIGIN:'https://drive.example.invalid',ADMIN_ORIGIN:origin,
     DEFAULT_ALLOWANCE_BYTES:'20000000000',COLLECTION_DEFAULT_TTL_SECONDS:'3600'};
   assert.throws(()=>configFrom({...env,COLLECTION_DEFAULT_TTL_SECONDS:'8640000000001'}),/COLLECTION_DEFAULT_TTL_SECONDS/);
@@ -98,12 +99,11 @@ function openDatabaseWithNewerReadOnly(path) {
 test('private Unix API validates credentials, CSRF, pagination and one-time keys',async()=>{
   const f=fixture();let db=openDatabase(f.path);
   db.exec("UPDATE intake_window SET closes_at='9999-12-31T23:59:59.999Z' WHERE id=1");
-  const config=configFrom({NODE_ENV:'production',APP_MODE:'production',ADMIN_OWNER_LOGIN:owner,ADMIN_SOCKET_PATH:f.socket,
+  const config=configFrom({NODE_ENV:'production',APP_MODE:'production',ADMIN_OWNER_LOGIN:owner,ADMIN_SOCKET_PATH:f.socket,GUEST_SOCKET_PATH:f.guest,
     DB_PATH:f.path,PUBLIC_ORIGIN:'https://drive.example.invalid',ADMIN_ORIGIN:origin});
   let servers=await startServers(config,[0,0],undefined,db);
   try {
-    const guest=`http://127.0.0.1:${servers[0].address().port}`;
-    assert.equal((await fetch(`${guest}/api/admin/collections`,{headers:{Host:'admin.example.invalid','Tailscale-User-Login':owner}})).status,404);
+    assert.equal((await http(f.guest,'/api/admin/collections',{headers:{Host:'admin.example.invalid','Tailscale-User-Login':owner}})).status,404);
     assert.equal((await http(f.socket,'/api/admin/collections')).status,403);
     assert.equal((await http(f.socket,'/api/admin/collections',{headers:{'Tailscale-User-Login':'wrong@example.invalid'}})).status,403);
     const identity={'Tailscale-User-Login':owner};
@@ -161,8 +161,12 @@ test('private Unix API validates credentials, CSRF, pagination and one-time keys
     assert.equal(db.prepare('SELECT count(*) n FROM admin_sessions').get().n,1);
     const sess=await http(f.socket,'/api/admin/session',{headers:{...identity,Cookie:cookie}});
     assert.equal(sess.status,200);assert.equal(sess.headers['set-cookie'][0].split(';')[0],cookie);
-    assert.notEqual(sess.body.csrfToken,csrf);
-    assert.equal((await http(f.socket,'/api/admin/collections',{method:'POST',headers:auth,body:{title:'Old CSRF'}})).status,403);
+    assert.equal(sess.body.csrfToken,csrf);
+    assert.equal((await http(f.socket,'/api/admin/collections',{method:'POST',headers:auth,body:{title:'Same CSRF'}})).status,201);
+    const sessionHash=createHash('sha256').update(cookie.split('=')[1]).digest('hex');
+    assert.equal(db.prepare('SELECT csrf_hash FROM admin_sessions WHERE token_hash=?').get(sessionHash).csrf_hash,
+      createHash('sha256').update(sess.body.csrfToken).digest('hex'));
+    assert.ok(!JSON.stringify(db.prepare('SELECT * FROM admin_sessions').all()).includes(sess.body.csrfToken));
     await Promise.all(servers.map(s=>new Promise(resolve=>s.close(resolve))));
     db.close();
     db=openDatabase(f.path);
@@ -170,6 +174,65 @@ test('private Unix API validates credentials, CSRF, pagination and one-time keys
     assert.equal((await http(f.socket,'/api/admin/collections',{method:'POST',headers:{...auth,'X-CSRF-Token':sess.body.csrfToken},body:{title:'After restart'}})).status,201);
     db.prepare('UPDATE admin_sessions SET expires_at=?').run('2000-01-01T00:00:00.000Z');
     assert.equal((await http(f.socket,'/api/admin/collections',{method:'POST',headers:{...auth,'X-CSRF-Token':sess.body.csrfToken},body:{title:'Expired'}})).status,403);
+  } finally {await Promise.all(servers.map(s=>new Promise(resolve=>s.close(resolve))));db.close();f.close();}
+});
+
+test('overlapping owner tabs keep one reusable CSRF token and fail closed',async()=>{
+  const f=fixture();
+  const config=configFrom({NODE_ENV:'production',APP_MODE:'production',ADMIN_OWNER_LOGIN:owner,ADMIN_SOCKET_PATH:f.socket,GUEST_SOCKET_PATH:f.guest,
+    DB_PATH:f.path,PUBLIC_ORIGIN:'https://drive.example.invalid',ADMIN_ORIGIN:origin});
+  const db=openDatabase(f.path);
+  const servers=await startServers(config,[0,0],undefined,db);
+  const identity={'Tailscale-User-Login':owner};
+  try {
+    const initial=await http(f.socket,'/api/admin/session',{headers:identity});
+    assert.equal(initial.status,200);
+    assert.match(initial.body.csrfToken,/^[A-Za-z0-9_-]{43}$/);
+    const cookie=initial.headers['set-cookie'][0].split(';')[0];
+    // Session read A and session read B overlap on the same owner cookie.
+    const [readA,readB]=await Promise.all([
+      http(f.socket,'/api/admin/session',{headers:{...identity,Cookie:cookie}}),
+      http(f.socket,'/api/admin/session',{headers:{...identity,Cookie:cookie}}),
+    ]);
+    for(const read of [readA,readB]) {
+      assert.equal(read.status,200);
+      assert.equal(read.body.csrfToken,initial.body.csrfToken);
+      assert.equal(read.headers['set-cookie'][0].split(';')[0],cookie);
+    }
+    const headers=token=>({...identity,Cookie:cookie,Origin:origin,'X-CSRF-Token':token,'Content-Type':'application/json'});
+    // Mutation A and mutation B use the tokens their own reads returned.
+    const [writeA,writeB]=await Promise.all([
+      http(f.socket,'/api/admin/collections',{method:'POST',headers:headers(readA.body.csrfToken),body:{title:'Tab A'}}),
+      http(f.socket,'/api/admin/collections',{method:'POST',headers:headers(readB.body.csrfToken),body:{title:'Tab B'}}),
+    ]);
+    assert.equal(writeA.status,201);assert.equal(writeB.status,201);assert.notEqual(writeA.body.id,writeB.body.id);
+    assert.equal(db.prepare('SELECT count(*) n FROM admin_sessions').get().n,1);
+    // The dashboard's refresh-before-write is preserved and returns the same token.
+    const refreshed=await http(f.socket,'/api/admin/session',{headers:{...identity,Cookie:cookie}});
+    assert.equal(refreshed.status,200);assert.equal(refreshed.body.csrfToken,initial.body.csrfToken);
+    assert.equal((await http(f.socket,'/api/admin/collections',{method:'POST',headers:headers(refreshed.body.csrfToken),body:{title:'Tab A again'}})).status,201);
+    // A token from an earlier read is still valid; the client never replays a request by itself.
+    assert.equal((await http(f.socket,'/api/admin/collections',{method:'POST',headers:headers(initial.body.csrfToken),body:{title:'Still valid'}})).status,201);
+    assert.equal(db.prepare("SELECT count(*) n FROM collections WHERE title='Tab A'").get().n,1);
+    assert.ok(!JSON.stringify(db.prepare('SELECT * FROM admin_sessions').all()).includes(initial.body.csrfToken));
+    const actionHeaders={...headers(initial.body.csrfToken),'X-Action-Id':'a'.repeat(32)};
+    const action=()=>http(f.socket,'/api/admin/collections',{method:'POST',headers:actionHeaders,body:{title:'Ambiguous once'}});
+    const accepted=await action();assert.equal(accepted.status,201);
+    const repeated=await action();assert.equal(repeated.status,409);
+    assert.equal(repeated.body.error.code,'OWNER_ACTION_ALREADY_RECEIVED');
+    assert.equal(db.prepare("SELECT count(*) n FROM collections WHERE title='Ambiguous once'").get().n,1);
+    const rotateHeaders={...headers(initial.body.csrfToken),'X-Action-Id':'b'.repeat(32)};
+    const rotate=()=>http(f.socket,`/api/admin/collections/${accepted.body.id}/rotate-key`,{method:'POST',headers:rotateHeaders});
+    assert.equal((await rotate()).status,200);
+    assert.equal((await rotate()).status,409);
+    assert.equal(db.prepare('SELECT credential_version FROM collections WHERE id=?').get(accepted.body.id).credential_version,2);
+    // Action admission is durable, but no one-time plaintext key is retained.
+    assert.equal(db.prepare('SELECT count(*) n FROM owner_actions').get().n,2);
+    // Origin, token, cookie, owner identity and expiry still fail closed.
+    for(const bad of [{Origin:'https://evil.invalid'},{'X-CSRF-Token':'wrong'},{'X-CSRF-Token':''},{Cookie:''},{'Tailscale-User-Login':'wrong@example.invalid'}])
+      assert.equal((await http(f.socket,'/api/admin/collections',{method:'POST',headers:{...headers(refreshed.body.csrfToken),...bad},body:{title:'No'}})).status,403);
+    db.prepare('UPDATE admin_sessions SET expires_at=?').run('2000-01-01T00:00:00.000Z');
+    assert.equal((await http(f.socket,'/api/admin/collections',{method:'POST',headers:headers(refreshed.body.csrfToken),body:{title:'Expired'}})).status,403);
   } finally {await Promise.all(servers.map(s=>new Promise(resolve=>s.close(resolve))));db.close();f.close();}
 });
 

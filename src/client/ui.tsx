@@ -29,6 +29,7 @@ export function problem(error: unknown): string {
     INVALID_INTAKE_WINDOW: 'Choose a valid closing time in the future.',
     INVALID_METADATA: 'The filename or file information is not supported. Rename the file and try again.',
     UPLOAD_FINALIZING: 'This file is already being saved or is completed. It cannot be cancelled.',
+    OWNER_ACTION_ALREADY_RECEIVED: 'This action was already received, but its response was lost. Refresh the collection or window status before deciding whether to make another change. One-time keys cannot be recovered; rotate the key if needed.',
     FORBIDDEN: 'This action is no longer authorized. Refresh your access and try again.',
     ORIGIN_REJECTED: 'Your access could not be verified. Refresh this page and try again.',
   };

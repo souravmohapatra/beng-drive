@@ -16,6 +16,7 @@
     "test:design": "node --test test/design.test.mjs",
     "preview:design": "vite --host 127.0.0.1 --port 4177 --strictPort",
     "smoke:storage": "node scripts/smoke-storage.mjs",
+    "smoke:upload-timing": "node scripts/smoke-upload-timing.mjs",
     "start": "node src/server/main.mjs",
     "smoke:container": "node scripts/smoke-container.mjs"
   },

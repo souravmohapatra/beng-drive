@@ -45,13 +45,13 @@ test('SQLite migration is repeatable and refuses a newer schema', () => {
   };
   try {
     let db = openDatabase(path);
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 6);
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 7);
     db.exec('CREATE TABLE fixture_sentinel (value TEXT NOT NULL)');
     db.prepare('INSERT INTO fixture_sentinel VALUES (?)').run(sentinel);
     db.close();
     db = openDatabase(path);
     assertSentinel(db);
-    db.exec('PRAGMA user_version=7');
+    db.exec('PRAGMA user_version=8');
     db.close();
     assert.throws(() => openDatabase(path), /Unsupported database schema/);
     const replacement = join(dir, 'replacement.sqlite');

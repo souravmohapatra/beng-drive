@@ -1,8 +1,12 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { digest, createCollection, listCollections, detailCollection, editCollection, rotateKey, revokeCollection } from './collections.mjs';
 
 const cookieName = '__Host-beng_admin';
 const token = () => randomBytes(32).toString('base64url');
+// The owner CSRF token is a one-way function of the session's stored token hash. Every
+// session read therefore returns the same value without holding a plaintext secret, and
+// overlapping tabs cannot invalidate each other's outstanding token.
+const csrfFor = sessionHash => createHash('sha256').update(`${sessionHash}:admin-csrf-v1`).digest('base64url');
 const fail = (status, code, allow) => { const error = new Error(code); error.status=status; error.code=code; error.allow=allow; throw error; };
 function cookie(req) {
   const values = (req.headers.cookie || '').split(';').map(x=>x.trim()).filter(x=>x.startsWith(`${cookieName}=`));
@@ -18,16 +22,27 @@ function session(db, req) {
   db.prepare('DELETE FROM admin_sessions WHERE expires_at<=?').run(new Date().toISOString());
   const current = existing(db,req);
   const raw = current?.raw || token();
-  const csrf = token();
+  const sessionHash = current?.row.token_hash || digest(raw);
+  const csrf = csrfFor(sessionHash);
+  const csrfHash = digest(csrf);
   const created = new Date().toISOString();
   const expires = current?.row.expires_at || new Date(Date.parse(created)+28800000).toISOString();
-  if (current) db.prepare('UPDATE admin_sessions SET csrf_hash=? WHERE token_hash=?').run(digest(csrf),digest(raw));
-  else db.prepare('INSERT INTO admin_sessions VALUES (?,?,?,?)').run(digest(raw),digest(csrf),created,expires);
+  if (current) db.prepare('UPDATE admin_sessions SET csrf_hash=? WHERE token_hash=? AND csrf_hash<>?').run(csrfHash,sessionHash,csrfHash);
+  else db.prepare('INSERT INTO admin_sessions VALUES (?,?,?,?)').run(sessionHash,csrfHash,created,expires);
   return { status:200, payload:{ status:'ok', csrfToken:csrf, expiresAt:expires }, headers:{ 'Set-Cookie':`${cookieName}=${raw}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=${Math.max(1,Math.floor((Date.parse(expires)-Date.now())/1000))}` } };
 }
 function mutation(db, req, origin) {
   const current = existing(db,req);
   if (!current || req.headers.origin !== origin || !/^[A-Za-z0-9_-]{43}$/.test(req.headers['x-csrf-token'] || '') || current.row.csrf_hash !== digest(req.headers['x-csrf-token'])) fail(403,'FORBIDDEN');
+  // Browsers can transparently resend a POST after a connection drops before
+  // response headers. Admit a dashboard action only once, including when its
+  // outcome is ambiguous; never persist/replay a plaintext one-time key.
+  const actionId = req.headers['x-action-id'];
+  if (actionId !== undefined) {
+    if (typeof actionId !== 'string' || !/^[0-9a-f]{32}$/.test(actionId)) fail(400,'INVALID_INPUT');
+    const accepted = db.prepare('INSERT OR IGNORE INTO owner_actions(session_token_hash,action_id) VALUES (?,?)').run(current.row.token_hash,actionId);
+    if (!accepted.changes) fail(409,'OWNER_ACTION_ALREADY_RECEIVED');
+  }
 }
 async function jsonBody(req) {
   if (!/^application\/json(?:;\s*charset=utf-8)?$/i.test(req.headers['content-type'] || '')) fail(400,'INVALID_INPUT');

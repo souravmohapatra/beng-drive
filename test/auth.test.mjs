@@ -18,10 +18,10 @@ const badKey=()=>randomBytes(32).toString('base64url');
 const now=Date.now();
 function fixture() {
   const dir=mkdtempSync(join(tmpdir(),'bd-auth-'));chmodSync(dir,0o700);
-  const path=join(dir,'app.sqlite'),socket=join(dir,'admin.sock');
-  const env={NODE_ENV:'production',APP_MODE:'production',ADMIN_OWNER_LOGIN:owner,ADMIN_SOCKET_PATH:socket,DB_PATH:path,
+  const path=join(dir,'app.sqlite'),socket=join(dir,'admin.sock'),guestSocket=join(mkdtempSync(join(dir,'guest-')),'guest.sock');
+  const env={NODE_ENV:'production',APP_MODE:'production',ADMIN_OWNER_LOGIN:owner,ADMIN_SOCKET_PATH:socket,GUEST_SOCKET_PATH:guestSocket,DB_PATH:path,
     PUBLIC_ORIGIN:guestOrigin,ADMIN_ORIGIN:adminOrigin};
-  return {dir,path,socket,env,close(){rmSync(dir,{recursive:true,force:true});}};
+  return {dir,path,socket,guestSocket,env,close(){rmSync(dir,{recursive:true,force:true});}};
 }
 function send(target,path,{method='GET',headers={},body,chunks}={}) {
   return new Promise((resolve,reject)=>{
@@ -40,7 +40,7 @@ async function setup({clock=()=>now}={}) {
   const f=fixture();let db=openDatabase(f.path);const config=configFrom(f.env);
   db.exec("UPDATE intake_window SET closes_at='9999-12-31T23:59:59.999Z' WHERE id=1");
   let servers=await startServers(config,[0,0],undefined,db,{clock});
-  const guest=()=>`http://127.0.0.1:${servers[0].address().port}`;
+  const guest=()=>f.guestSocket;
   const identity={'Tailscale-User-Login':owner};
   const session=await send(f.socket,'/api/admin/session',{headers:identity});
   const admin={...identity,Cookie:session.headers['set-cookie'][0].split(';')[0],Origin:adminOrigin,
@@ -52,8 +52,9 @@ async function setup({clock=()=>now}={}) {
   return {f,get db(){return db;},set db(x){db=x;},config,get servers(){return servers;},set servers(x){servers=x;},guest,admin,identity,create,
     async close(){await Promise.all(servers.map(s=>new Promise(resolve=>{s.closeAllConnections();s.close(resolve);})));db.close();f.close();}};
 }
+const verified='198.51.100.7';
 const unlock=(ctx,c,key,name='Same Name',headers={})=>send(ctx.guest(),`/api/c/${c.token}/unlock`,{
-  method:'POST',headers:{Origin:guestOrigin,'Content-Type':'application/json',...headers},body:{key,displayName:name}});
+  method:'POST',headers:{Origin:guestOrigin,'Content-Type':'application/json','CF-Connecting-IP':verified,...headers},body:{key,displayName:name}});
 const cookie=r=>r.headers['set-cookie']?.[0].split(';')[0];
 
 test('guest grants stay private across jars, collections, restart and rotation',async()=>{
@@ -133,13 +134,15 @@ test('unlock input, origin, cookies and future write guard fail closed',async()=
   try {
     const c=await ctx.create('Guarded');
     const path=`/api/c/${c.token}/unlock`;
-    const valid={'Content-Type':'application/json',Origin:guestOrigin};
+    const valid={'Content-Type':'application/json',Origin:guestOrigin,'CF-Connecting-IP':verified};
     const post=(body,headers=valid)=>{tick+=900001;return send(ctx.guest(),path,{method:'POST',headers,body});};
     assert.equal((await send(ctx.guest(),path)).status,405);
     assert.equal((await send(ctx.guest(),`/api/c/${c.token}/session`,{method:'POST'})).headers.allow,'GET');
     assert.equal((await send(ctx.guest(),`/api/c/${c.token}/uploads`,{method:'DELETE'})).status,405);
     assert.equal((await post({key:c.key,displayName:'n'},{...valid,Origin:'https://other.invalid'})).status,403);
-    assert.equal((await post({key:c.key,displayName:'n'},{'Content-Type':'application/json'})).status,403);
+    assert.equal((await post({key:c.key,displayName:'n'},{'Content-Type':'application/json','CF-Connecting-IP':verified})).status,403);
+    assert.equal((await post({key:c.key,displayName:'n'},{Origin:guestOrigin,'Content-Type':'application/json','CF-Connecting-IP':'not-an-ip'})).status,403);
+    assert.equal((await post({key:c.key,displayName:'n'},{Origin:guestOrigin,'Content-Type':'application/json'})).status,403);
     assert.equal((await post({key:c.key,displayName:'n'},{...valid,Host:'evil.invalid',Origin:'https://evil.invalid'})).status,403);
     assert.equal((await post({key:c.key,displayName:'n',extra:true})).status,400);
     assert.equal((await post({displayName:'n'})).status,400);
@@ -173,21 +176,31 @@ test('unlock input, origin, cookies and future write guard fail closed',async()=
   } finally {await ctx2.close();}
 });
 
-test('persisted limits honor exact boundaries, forged forwarding and recovery',async()=>{
+test('verified connector sources get separate buckets while forged forwarding stays inert',async()=>{
   let tick=now;const ctx=await setup({clock:()=>tick});
+  const A={'CF-Connecting-IP':'198.51.100.7'};
+  const B={'CF-Connecting-IP':'203.0.113.9'};
   try {
     const c=await ctx.create('Limited');
     for(let i=0;i<5;i++) {
-      const r=await unlock(ctx,c,badKey(),'n',{'CF-Connecting-IP':`198.51.100.${i+1}`,'X-Forwarded-For':`192.0.2.${i+1}`,Forwarded:`for=203.0.113.${i+1}`,Host:'forged.invalid'});
+      const r=await unlock(ctx,c,badKey(),'n',{...A,'X-Forwarded-For':`192.0.2.${i+1}`,Forwarded:`for=203.0.113.${i+1}`,Host:'forged.invalid'});
       assert.equal(r.status,401);
     }
-    let r=await unlock(ctx,c,c.key);assert.equal(r.status,429);assert.equal(r.headers['retry-after'],'900');assert.equal(r.body.error.retryAfterSeconds,900);
+    let r=await unlock(ctx,c,c.key,'A person',A);assert.equal(r.status,429);assert.equal(r.headers['retry-after'],'900');assert.equal(r.body.error.retryAfterSeconds,900);
     assert.equal(ctx.db.prepare('SELECT count(*) n FROM unlock_attempts').get().n,5);
+    assert.equal(ctx.db.prepare('SELECT count(*) n FROM unlock_buckets').get().n,1);
+    // A different verified source address on the same collection is unaffected, and forged forwarding headers did not move A.
+    r=await unlock(ctx,c,c.key,'B person',B);assert.equal(r.status,200);
+    assert.equal(ctx.db.prepare('SELECT count(*) n FROM unlock_attempts').get().n,6);
+    assert.equal(ctx.db.prepare('SELECT count(*) n FROM unlock_buckets').get().n,2);
+    // A forged forwarding header alone cannot select another bucket while arriving without the verified source.
+    assert.equal((await send(ctx.guest(),`/api/c/${c.token}/unlock`,{method:'POST',headers:{Origin:guestOrigin,'Content-Type':'application/json','X-Forwarded-For':'198.51.100.7'},body:{key:c.key,displayName:'n'}})).status,403);
+    assert.equal(ctx.db.prepare('SELECT count(*) n FROM unlock_attempts').get().n,6);
     await Promise.all(ctx.servers.map(s=>new Promise(resolve=>{s.closeAllConnections();s.close(resolve);})));ctx.db.close();ctx.db=openDatabase(ctx.f.path);
     ctx.servers=await startServers(ctx.config,[0,0],undefined,ctx.db,{clock:()=>tick});
-    r=await unlock(ctx,c,c.key);assert.equal(r.status,429);assert.equal(r.headers['retry-after'],'900');
-    tick+=899000;r=await unlock(ctx,c,c.key);assert.equal(r.status,429);assert.equal(r.headers['retry-after'],'1');
-    tick+=1001;r=await unlock(ctx,c,c.key);assert.equal(r.status,200);
+    r=await unlock(ctx,c,c.key,'A person',A);assert.equal(r.status,429);assert.equal(r.headers['retry-after'],'900');
+    tick+=899000;r=await unlock(ctx,c,c.key,'A person',A);assert.equal(r.status,429);assert.equal(r.headers['retry-after'],'1');
+    tick+=1001;r=await unlock(ctx,c,c.key,'A person',A);assert.equal(r.status,200);
     assert.equal(ctx.db.prepare('SELECT count(*) n FROM unlock_attempts').get().n,1);
     assert.equal(normalizeSourceIP('::ffff:127.0.0.1'),'127.0.0.1');
     assert.equal(normalizeSourceIP('2001:0db8:0000:0000:0000:0000:0000:0001'),'2001:db8::1');
@@ -205,14 +218,14 @@ test('collection, global and distinct-source caps are bounded and recover',async
     tick+=900001;r=await unlock(ctx,c,c.key,'n',{Cookie:jar});assert.equal(r.status,200);
     ctx.db.prepare('DELETE FROM unlock_attempts').run();ctx.db.prepare('DELETE FROM unlock_buckets').run();
     for(let i=0;i<1000;i++) {
-      r=await send(ctx.guest(),`/api/c/${badKey()}/unlock`,{method:'POST',headers:{Origin:guestOrigin,'Content-Type':'application/json'},body:{key:c.key,displayName:'n'}});
+      r=await send(ctx.guest(),`/api/c/${badKey()}/unlock`,{method:'POST',headers:{Origin:guestOrigin,'Content-Type':'application/json','CF-Connecting-IP':verified},body:{key:c.key,displayName:'n'}});
       assert.equal(r.status,404);
     }
-    r=await send(ctx.guest(),`/api/c/${badKey()}/unlock`,{method:'POST',headers:{Origin:guestOrigin,'Content-Type':'application/json'},body:{key:c.key,displayName:'n'}});
+    r=await send(ctx.guest(),`/api/c/${badKey()}/unlock`,{method:'POST',headers:{Origin:guestOrigin,'Content-Type':'application/json','CF-Connecting-IP':verified},body:{key:c.key,displayName:'n'}});
     assert.equal(r.status,429);assert.equal(r.headers['retry-after'],'60');
     assert.equal(ctx.db.prepare('SELECT count(*) n FROM unlock_attempts WHERE collection_id IS NOT NULL').get().n,0);
     assert.equal(ctx.db.prepare('SELECT count(*) n FROM unlock_buckets').get().n,0);
-    tick+=60001;r=await send(ctx.guest(),`/api/c/${badKey()}/unlock`,{method:'POST',headers:{Origin:guestOrigin,'Content-Type':'application/json'},body:{key:c.key,displayName:'n'}});assert.equal(r.status,404);
+    tick+=60001;r=await send(ctx.guest(),`/api/c/${badKey()}/unlock`,{method:'POST',headers:{Origin:guestOrigin,'Content-Type':'application/json','CF-Connecting-IP':verified},body:{key:c.key,displayName:'n'}});assert.equal(r.status,404);
     ctx.db.prepare('DELETE FROM unlock_attempts').run();
     const add=ctx.db.prepare('INSERT INTO unlock_buckets VALUES (?,?,?)');ctx.db.exec('BEGIN IMMEDIATE');
     try {for(let i=0;i<10000;i++)add.run(c.id,`2001:db8::${i.toString(16)}`,tick);ctx.db.exec('COMMIT');}
@@ -232,7 +245,7 @@ test('in-flight unlock observes rotation after body arrival and concurrent attem
     const body=JSON.stringify({key:c.key,displayName:'Concurrent person'});
     let finish;
     const pending=new Promise((resolve,reject)=>{
-      const req=request({hostname:'127.0.0.1',port:ctx.servers[0].address().port,path,method:'POST',headers:{Origin:guestOrigin,'Content-Type':'application/json','Content-Length':Buffer.byteLength(body)}},res=>{
+      const req=request({socketPath:ctx.f.guestSocket,path,method:'POST',headers:{Origin:guestOrigin,'Content-Type':'application/json','CF-Connecting-IP':verified,'Content-Length':Buffer.byteLength(body)}},res=>{
         const chunks=[];res.on('data',x=>chunks.push(x));res.on('end',()=>resolve({status:res.statusCode,body:JSON.parse(Buffer.concat(chunks).toString())}));
       });req.on('error',reject);req.write(body.slice(0,10));finish=()=>req.end(body.slice(10));
     });
@@ -258,15 +271,15 @@ test('v2 migration retains collection, admin and referenced receipt rows',async(
     db.prepare('INSERT INTO uploads(id,collection_id,grant_id,original_name,storage_locator,declared_size,status,created_at,updated_at,completed_at) VALUES (?,?,?,?,?,0,\'completed\',?,?,?)')
       .run('upload','c','grant','saved.txt','path/saved',stamp,stamp,stamp);
     db.prepare('INSERT INTO admin_sessions VALUES (?,?,?,?)').run('adminhash','admincsrf',stamp,stamp);
-    db.exec('DROP TABLE intake_window; DROP TABLE cleanup_state; DROP INDEX uploads_cleanup_idx; ALTER TABLE uploads DROP COLUMN transfer_at; ALTER TABLE uploads DROP COLUMN deletion_intent; ALTER TABLE uploads DROP COLUMN deleting_at; DROP TABLE guest_csrf; DROP TABLE unlock_attempts; DROP TABLE unlock_buckets; DROP INDEX uploads_recovery_idx; ALTER TABLE uploads DROP COLUMN content_hash; ALTER TABLE uploads DROP COLUMN upload_metadata; DELETE FROM schema_migrations WHERE version IN (3,4,5,6); PRAGMA user_version=2');
+    db.exec('DROP TABLE owner_actions; DROP TABLE intake_window; DROP TABLE cleanup_state; DROP INDEX uploads_cleanup_idx; ALTER TABLE uploads DROP COLUMN transfer_at; ALTER TABLE uploads DROP COLUMN deletion_intent; ALTER TABLE uploads DROP COLUMN deleting_at; DROP TABLE guest_csrf; DROP TABLE unlock_attempts; DROP TABLE unlock_buckets; DROP INDEX uploads_recovery_idx; ALTER TABLE uploads DROP COLUMN content_hash; ALTER TABLE uploads DROP COLUMN upload_metadata; DROP INDEX uploads_attempt_idx; ALTER TABLE uploads DROP COLUMN attempt_id; DELETE FROM schema_migrations WHERE version IN (3,4,5,6,7); PRAGMA user_version=2');
     db.close();db=openDatabase(f.path);
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version,6);
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version,7);
     assert.equal(db.prepare('SELECT count(*) n FROM collections').get().n,1);
     assert.equal(db.prepare('SELECT count(*) n FROM uploads WHERE grant_id=?').get('grant').n,1);
     assert.equal(db.prepare('SELECT count(*) n FROM admin_sessions').get().n,1);
     assert.equal(db.prepare('PRAGMA foreign_key_check').all().length,0);
     db.close();db=openDatabase(f.path);assert.equal(db.prepare('SELECT count(*) n FROM schema_migrations WHERE version=3').get().n,1);
-    db.exec('PRAGMA user_version=7');db.close();
+    db.exec('PRAGMA user_version=8');db.close();
     assert.throws(()=>openDatabase(f.path),/Unsupported database schema/);
     db=null;
   } finally {db?.close();f.close();}

@@ -8,7 +8,7 @@ export function openDatabase(path) {
   try {
     db.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000');
     const version = db.prepare('PRAGMA user_version').get().user_version;
-    if (version > 6) throw new Error('Unsupported database schema');
+    if (version > 7) throw new Error('Unsupported database schema');
     if (version < 1) {
       db.exec('BEGIN IMMEDIATE');
       try {
@@ -137,6 +137,23 @@ export function openDatabase(path) {
           INSERT INTO intake_window (id,closes_at) VALUES (1,NULL);
           INSERT INTO schema_migrations VALUES (6, CURRENT_TIMESTAMP);
           PRAGMA user_version=6;
+        `);
+        db.exec('COMMIT');
+      } catch (error) { db.exec('ROLLBACK'); throw error; }
+    }
+    if (version < 7) {
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        db.exec(`
+          ALTER TABLE uploads ADD COLUMN attempt_id TEXT CHECK(attempt_id IS NULL OR length(attempt_id) BETWEEN 16 AND 64);
+          CREATE UNIQUE INDEX uploads_attempt_idx ON uploads(grant_id, attempt_id) WHERE attempt_id IS NOT NULL;
+          CREATE TABLE owner_actions (
+            session_token_hash TEXT NOT NULL REFERENCES admin_sessions(token_hash) ON DELETE CASCADE,
+            action_id TEXT NOT NULL CHECK(length(action_id)=32),
+            PRIMARY KEY(session_token_hash,action_id)
+          );
+          INSERT INTO schema_migrations VALUES (7, CURRENT_TIMESTAMP);
+          PRAGMA user_version=7;
         `);
         db.exec('COMMIT');
       } catch (error) { db.exec('ROLLBACK'); throw error; }

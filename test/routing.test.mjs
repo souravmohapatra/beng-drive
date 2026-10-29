@@ -21,32 +21,45 @@ function socketGet(socketPath, path, headers = {}) {
   });
 }
 
-test('production admin is socket-only and guest cannot select its router', async () => {
+test('production admin and guest listeners are socket-only and cannot select each other router', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'bd-routing-'));
   chmodSync(dir, 0o700);
   const socketPath = join(dir, 'admin.sock');
+  const guestDir = mkdtempSync(join(dir, 'guest-'));
+  const guestSocket = join(guestDir, 'guest.sock');
   const env = {
     NODE_ENV: 'production', APP_MODE: 'production', ADMIN_OWNER_LOGIN: owner,
-    ADMIN_SOCKET_PATH: socketPath, DB_PATH: join(dir, 'app.sqlite'),
+    ADMIN_SOCKET_PATH: socketPath, GUEST_SOCKET_PATH: guestSocket, DB_PATH: join(dir, 'app.sqlite'),
     PUBLIC_ORIGIN: 'https://drive.example.invalid', ADMIN_ORIGIN: 'https://admin.example.invalid',
   };
   assert.throws(() => configFrom({ ...env, ADMIN_SOCKET_PATH: '' }), /ADMIN_SOCKET_PATH/);
   assert.throws(() => configFrom({ ...env, TRUSTED_ADMIN_PROXY_IP: '127.0.0.1' }), /ADMIN_SOCKET_PATH/);
   assert.throws(() => configFrom({ ...env, ADMIN_SOCKET_PATH: '/tmp/other.sock' }), /ADMIN_SOCKET_PATH/);
+  assert.throws(() => configFrom({ ...env, GUEST_SOCKET_PATH: '' }), /GUEST_SOCKET_PATH/);
+  assert.throws(() => configFrom({ ...env, GUEST_SOCKET_PATH: join(dir, 'guest.sock') }), /GUEST_SOCKET_PATH/);
+  assert.throws(() => configFrom({ ...env, GUEST_SOCKET_PATH: socketPath }), /GUEST_SOCKET_PATH/);
+  assert.throws(() => configFrom({ ...env, GUEST_SOCKET_PATH: '/data/guest.sock' }), /GUEST_SOCKET_PATH/);
   const config = configFrom(env);
   const db = openDatabase(join(dir, 'app.sqlite'));
   db.exec("UPDATE intake_window SET closes_at='9999-12-31T23:59:59.999Z' WHERE id=1");
   const servers = await startServers(config, [0, 0], undefined, db);
   try {
-    const guest = `http://127.0.0.1:${servers[0].address().port}`;
     const forged = { Host: 'admin.example.invalid', 'Tailscale-User-Login': owner, 'X-Forwarded-For': '127.0.0.1' };
-    assert.equal((await fetch(`${guest}/api/admin/session`, { headers: forged })).status, 404);
-    assert.equal((await fetch(`${guest}/admin`, { headers: forged })).status, 404);
-    assert.equal((await fetch(`${guest}/`, { headers: forged })).status, 200);
+    assert.equal((await socketGet(guestSocket, '/api/admin/session', forged)).status, 404);
+    assert.equal((await socketGet(guestSocket, '/admin', forged)).status, 404);
+    assert.equal((await socketGet(guestSocket, '/', forged)).status, 200);
+    assert.equal((await socketGet(guestSocket, '/health/live')).status, 200);
+    assert.equal(typeof servers[0].address(), 'string');
+    assert.equal(servers[0].address(), guestSocket);
     assert.equal(typeof servers[1].address(), 'string');
     assert.equal(lstatSync(socketPath).mode & 0o777, 0o600);
-    const connect = createConnection({ port: config.adminPort, host: '127.0.0.1' });
-    assert.equal(await new Promise(resolve => { connect.once('error', () => resolve('refused')); connect.once('connect', () => resolve('open')); }), 'refused');
+    assert.equal(lstatSync(guestSocket).mode & 0o777, 0o600);
+    assert.equal(lstatSync(guestDir).mode & 0o777, 0o700);
+    // Neither listener accepts production TCP: the guest socket directory is the only connector-reachable path.
+    for (const port of [config.guestPort, config.adminPort]) {
+      const connect = createConnection({ port, host: '127.0.0.1' });
+      assert.equal(await new Promise(resolve => { connect.once('error', () => resolve('refused')); connect.once('connect', () => resolve('open')); }), 'refused');
+    }
     assert.equal((await socketGet(socketPath, '/api/admin/session')).status, 403);
     assert.equal((await socketGet(socketPath, '/health/live')).status, 403);
     assert.equal((await socketGet(socketPath, '/api/admin/session', { 'Tailscale-User-Login': 'wrong@example.invalid' })).status, 403);

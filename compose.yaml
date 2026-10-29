@@ -14,6 +14,9 @@ services:
       ADMIN_ORIGIN: ${ADMIN_ORIGIN}
       ADMIN_OWNER_LOGIN: ${ADMIN_OWNER_LOGIN}
       ADMIN_SOCKET_PATH: /var/lib/beng-drive/admin.sock
+      # Production guest ingress is this private Unix socket; no guest TCP port is published or bound.
+      # The host directory guest/ must pre-exist Beng-owned mode 0700.
+      GUEST_SOCKET_PATH: /var/lib/beng-drive/guest/guest.sock
       FILE_MAX_BYTES: ${FILE_MAX_BYTES:-10000000000}
       DEFAULT_ALLOWANCE_BYTES: ${DEFAULT_ALLOWANCE_BYTES:-10000000000}
       FREE_SPACE_FLOOR_BYTES: ${FREE_SPACE_FLOOR_BYTES:-10000000000}
@@ -23,8 +26,6 @@ services:
       SESSION_ACTIVE_TRANSFERS: ${SESSION_ACTIVE_TRANSFERS:-2}
       CLEANUP_INTERVAL_SECONDS: ${CLEANUP_INTERVAL_SECONDS:-3600}
       PARTIAL_IDLE_SECONDS: ${PARTIAL_IDLE_SECONDS:-172800}
-    ports:
-      - "127.0.0.1:4310:4310"
     volumes:
       - type: bind
         source: ${STATE_BIND_SOURCE:-/home/beng/.local/share/beng-drive}

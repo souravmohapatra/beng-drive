@@ -10,7 +10,9 @@ try {
   db = openDatabase(config.dbPath);
   const storage = new StoragePool({ root: '/data', expectedSource: '192.168.68.67:/volume3/workspace/beng-drive' });
   servers = await startServers(config, undefined, storage, db);
-  console.info(JSON.stringify({ event: 'started', guestPort: config.guestPort, adminTransport: config.adminSocketPath ? 'unix' : 'fixture_tcp' }));
+  console.info(JSON.stringify({ event: 'started', guestPort: config.guestPort,
+    guestTransport: config.guestSocketPath ? 'unix' : 'fixture_tcp',
+    adminTransport: config.adminSocketPath ? 'unix' : 'fixture_tcp' }));
 } catch (error) {
   console.error(JSON.stringify({ event: 'startup_failed', ...(error.setting ? { setting: error.setting } : {}) }));
   process.exitCode = 1;

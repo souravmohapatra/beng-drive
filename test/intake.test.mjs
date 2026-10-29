@@ -169,7 +169,7 @@ test('upgrading v5 closes intake while preserving collections and upload reserva
     const c = await x.create(), auth = await x.unlock(c), path = await x.post(c, auth, 4), id = path.split('/').at(-1);
     await x.stop();
     const legacy = new DatabaseSync(x.config.dbPath);
-    legacy.exec('DROP TABLE intake_window; DELETE FROM schema_migrations WHERE version=6; PRAGMA user_version=5'); legacy.close();
+    legacy.exec('DROP TABLE owner_actions; DROP INDEX uploads_attempt_idx; ALTER TABLE uploads DROP COLUMN attempt_id; DROP TABLE intake_window; DELETE FROM schema_migrations WHERE version>=6; PRAGMA user_version=5'); legacy.close();
     await x.restart();
     assert.equal((await send(x.guest(), `/api/c/${c.token}/session`, { headers: auth })).status, 403);
     assert.equal(commitment(x.db, c.id).reservedBytes, 4);

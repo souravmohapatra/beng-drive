@@ -659,16 +659,18 @@ test('v4 migration keeps completed receipt identity and rejects future schema', 
     let db = new DatabaseSync(x.config.dbPath);
     db.exec(`DROP TABLE intake_window; DROP TABLE cleanup_state; DROP INDEX uploads_cleanup_idx;
       ALTER TABLE uploads DROP COLUMN transfer_at; ALTER TABLE uploads DROP COLUMN deletion_intent;
-      ALTER TABLE uploads DROP COLUMN deleting_at; DELETE FROM schema_migrations WHERE version IN (5,6); PRAGMA user_version=4`);
+      ALTER TABLE uploads DROP COLUMN deleting_at; DROP INDEX uploads_attempt_idx;
+      ALTER TABLE uploads DROP COLUMN attempt_id; DROP TABLE owner_actions;
+      DELETE FROM schema_migrations WHERE version IN (5,6,7); PRAGMA user_version=4`);
     db.close();
     db = openDatabase(x.config.dbPath);
-    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 6);
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, 7);
     const migrated = db.prepare('SELECT completed_at,content_hash,storage_locator FROM uploads WHERE id=?').get(id);
     assert.equal(migrated.completed_at, original.completed_at);
     assert.equal(migrated.content_hash, original.content_hash);
     assert.equal(migrated.storage_locator, original.storage_locator);
     assert.equal(commitment(db, c.id).completedCount, 1);
-    db.exec('PRAGMA user_version=7'); db.close();
+    db.exec('PRAGMA user_version=8'); db.close();
     assert.throws(() => openDatabase(x.config.dbPath), /Unsupported database schema/);
   } finally { await x.close(); }
 });

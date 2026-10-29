@@ -33,13 +33,13 @@ async function waitFor(run,accept,label) {
   for(let i=0;i<250;i++) {const value=await run();if(accept(value))return value;await pause(20);}
   throw new Error(`${label} did not settle`);
 }
-async function setup() {
+async function setup(options={}) {
   const dir=realpathSync(mkdtempSync(join(tmpdir(),'bd-completion-')));chmodSync(dir,0o700);
   const root=join(dir,'nas');mkdirSync(root,{mode:0o700});
   const config=configFrom({APP_MODE:'fixture',ADMIN_OWNER_LOGIN:owner,ADMIN_SOCKET_PATH:join(dir,'admin.sock'),DB_PATH:join(dir,'app.sqlite'),PUBLIC_ORIGIN:origin,ADMIN_ORIGIN:adminOrigin,FREE_SPACE_FLOOR_BYTES:'1'});
   let db=openDatabase(config.dbPath),storage=new StoragePool({root,fixture:true,expectedSource:''});
   db.exec("UPDATE intake_window SET closes_at='9999-12-31T23:59:59.999Z' WHERE id=1");
-  let servers=await startServers(config,[0,0],storage,db);
+  let servers=await startServers(config,[0,0],storage,db,options);
   const guest=()=>`http://127.0.0.1:${servers[0].address().port}`;
   const identity={'Tailscale-User-Login':owner};
   const session=await send(config.adminSocketPath,'/api/admin/session',{headers:identity});
@@ -55,8 +55,10 @@ async function setup() {
   };
   let open=true;
   const stop=async()=>{if(!open)return;await Promise.all(servers.map(s=>new Promise(resolve=>{s.closeAllConnections();s.close(resolve);})));db.close();open=false;};
-  const restart=async()=>{
-    await stop();db=openDatabase(config.dbPath);storage=new StoragePool({root,fixture:true,expectedSource:''});servers=await startServers(config,[0,0],storage,db);open=true;
+  const restart=async(options={},configureStorage)=>{
+    await stop();db=openDatabase(config.dbPath);storage=new StoragePool({root,fixture:true,expectedSource:''});
+    configureStorage?.(storage);
+    servers=await startServers(config,[0,0],storage,db,options);open=true;
     await waitFor(()=>send(config.adminSocketPath,'/health/ready',{headers:identity}),r=>r.status===200,'startup readiness');
   };
   const close=async()=>{await stop();rmSync(dir,{recursive:true,force:true});};
@@ -323,6 +325,182 @@ test('timed-out finalizer retains claim until the underlying worker settles',asy
     await waitFor(()=>send(x.config.adminSocketPath,'/health/ready',{headers:{'Tailscale-User-Login':owner}}),r=>r.status===200,'true settlement');
     const done=await x.completed(c,a,id);assert.equal(done.body.status,'completed');
     assert.equal(attempts,2);
+    assert.deepEqual({...commitment(x.db,c.id)},{completedBytes:5,reservedBytes:0,completedCount:1,reservedCount:0});
+  } finally {await x.close();}
+});
+
+test('real finalizer settlement completes after every response deadline without a poll or restart',async()=>{
+  const x=await setup();
+  try {
+    const c=await x.create('Late durable success'),a=await x.unlock(c,'A');
+    const made=await x.post(c,a,5,'late.txt');assert.equal(made.status,201);
+    const id=made.headers.location.split('/').at(-1),submit=x.storage.submit.bind(x.storage);
+    let attempts=0,settlement,deadline;
+    const timedOut=new Promise(resolve=>{deadline=resolve;});
+    x.storage.submit=(op,args,stream,ms)=>{
+      if(op!=='finalize')return submit(op,args,stream,ms);
+      attempts++;
+      const task=submit(op,args,stream,1);
+      settlement=task.settled;
+      task.catch(error=>{assert.equal(error.code,'STORAGE_TIMEOUT');deadline();});
+      return task;
+    };
+    assert.equal((await x.patch(made.headers.location,a,0,Buffer.from('abcde'))).status,204);
+    await timedOut;
+    assert.equal(x.storage.counts.active,1);
+    assert.equal((await x.receipt(c,a,id)).body.status,'finalizing');
+    assert.equal((await x.post(c,a,1,'blocked.txt')).status,503);
+    const evidence=await settlement;
+    await waitFor(()=>Promise.resolve(x.db.prepare('SELECT * FROM uploads WHERE id=?').get(id)),
+      row=>row.status==='completed','late settlement without guest retry');
+    const row=x.db.prepare('SELECT * FROM uploads WHERE id=?').get(id);
+    assert.equal(row.content_hash,evidence.hash);
+    assert.equal(readFileSync(join(x.root,row.storage_locator),'utf8'),'abcde');
+    assert.equal(attempts,1);
+    assert.deepEqual({...commitment(x.db,c.id)},{completedBytes:5,reservedBytes:0,completedCount:1,reservedCount:0});
+    const completedAt=row.completed_at;
+    await x.restart();
+    assert.equal(x.db.prepare('SELECT completed_at FROM uploads WHERE id=?').get(id).completed_at,completedAt);
+  } finally {await x.close();}
+});
+
+test('late worker failure keeps reservation and recovers once from validated evidence',async()=>{
+  const x=await setup();
+  try {
+    const c=await x.create('Late failure'),a=await x.unlock(c,'A');
+    const made=await x.post(c,a,5,'late-failure.txt');assert.equal(made.status,201);
+    const id=made.headers.location.split('/').at(-1),submit=x.storage.submit.bind(x.storage);
+    let attempts=0,settlement;
+    x.storage.submit=(op,args,stream,ms)=>{
+      if(op!=='finalize')return submit(op,args,stream,ms);
+      attempts++;
+      const task=submit(op,attempts===1?{...args,fault:'after_evidence'}:args,stream,1);
+      settlement=task.settled.catch(error=>error);
+      return task;
+    };
+    assert.equal((await x.patch(made.headers.location,a,0,Buffer.from('abcde'))).status,204);
+    await waitFor(()=>Promise.resolve(settlement),v=>!!v,'worker dispatch');
+    await settlement;
+    await waitFor(()=>send(x.config.adminSocketPath,'/health/ready',{headers:{'Tailscale-User-Login':owner}}),r=>r.status===200,'late failed claim release');
+    const pending=x.db.prepare('SELECT * FROM uploads WHERE id=?').get(id);
+    assert.equal(pending.status,'finalizing');assert.equal(pending.error_code,'STORAGE_ERROR');
+    assert.deepEqual({...commitment(x.db,c.id)},{completedBytes:0,reservedBytes:5,completedCount:0,reservedCount:1});
+    const done=await x.completed(c,a,id);
+    assert.equal(done.body.status,'completed');assert.equal(attempts,2);
+    assert.deepEqual({...commitment(x.db,c.id)},{completedBytes:5,reservedBytes:0,completedCount:1,reservedCount:0});
+  } finally {await x.close();}
+});
+
+test('startup protection precedes the first guest bind request and leaves failed recovery visible',async()=>{
+  const x=await setup();
+  try {
+    const c=await x.create('Startup gate'),a=await x.unlock(c,'A');
+    const made=await x.post(c,a,5,'resumable.txt');assert.equal(made.status,201);
+    const id=made.headers.location.split('/').at(-1);
+    let calls=0;
+    await x.restart({onGuestListening:async server=>{
+      calls++;
+      const url=`http://127.0.0.1:${server.address().port}`;
+      assert.equal((await send(url,'/health/live')).status,200);
+      assert.equal((await send(url,`/uploads/${c.token}`,{method:'POST',headers:{...a,'Upload-Length':'1','Upload-Metadata':meta('early.txt')}})).status,503);
+      assert.equal((await send(url,made.headers.location,{method:'HEAD',headers:a})).status,503);
+      assert.equal((await send(url,made.headers.location,{method:'PATCH',headers:{...a,'Content-Type':'application/offset+octet-stream','Upload-Offset':'0'},body:'x'})).status,503);
+      assert.equal((await send(url,made.headers.location,{method:'DELETE',headers:a})).status,503);
+    }},pool=>{
+      const submit=pool.submit.bind(pool);
+      pool.submit=(op,args,stream,ms)=>{
+        if(op==='inspect'&&args.id===id) {
+          const task=Promise.reject(Object.assign(new Error('fixture'),{code:'EIO'}));task.settled=task.catch(()=>{});return task;
+        }
+        return submit(op,args,stream,ms);
+      };
+    });
+    assert.equal(calls,1);
+    const health=await send(x.config.adminSocketPath,'/api/admin/health',{headers:x.admin});
+    assert.equal(health.status,200);assert.equal(health.body.recovery.partialRecovery,1);
+    assert.equal(health.body.recovery.startupPending,false);
+    assert.equal(x.db.prepare('SELECT error_code FROM uploads WHERE id=?').get(id).error_code,'STORAGE_ERROR');
+    assert.equal(readFileSync(join(x.root,'partials',`${id}.part`)).length,0);
+    assert.equal(commitment(x.db,c.id).reservedBytes,5);
+  } finally {await x.close();}
+});
+
+test('bounded background recovery reaches later pages and deletion despite an early failure and closed intake',async()=>{
+  let recover;
+  const x=await setup({onRecoveryReady:run=>{recover=run;}});
+  try {
+    const c=await x.create('Completion debt'),a=await x.unlock(c,'A');
+    const d=await x.create('Deletion debt'),b=await x.unlock(d,'B');
+    const partial=await x.post(d,b,1,'delete.txt');assert.equal(partial.status,201);
+    const partialId=partial.headers.location.split('/').at(-1),submit=x.storage.submit.bind(x.storage);
+    let failing=true,first,healthyCleanup=0;
+    x.storage.submit=(op,args,stream,ms)=>{
+      if(op==='cleanupCompletion') {
+        if(failing||args.id===first) {
+          const task=Promise.reject(Object.assign(new Error('fixture'),{code:'EACCES'}));task.settled=task.catch(()=>{});return task;
+        }
+        healthyCleanup++;
+      }
+      return submit(op,args,stream,ms);
+    };
+    for(let i=0;i<18;i++) {
+      const made=await x.post(c,a,0,`debt-${i}.txt`);assert.equal(made.status,201);
+      const id=made.headers.location.split('/').at(-1);
+      await waitFor(()=>Promise.resolve(x.db.prepare('SELECT error_code FROM uploads WHERE id=?').get(id)),r=>r.error_code==='CLEANUP_ERROR','completion cleanup debt');
+    }
+    first=x.db.prepare("SELECT id FROM uploads WHERE status='completed' ORDER BY id LIMIT 1").get().id;
+    const before=await send(x.config.adminSocketPath,'/api/admin/health',{headers:x.admin});
+    assert.equal(before.body.recovery.completionCleanup,18);
+    assert.equal(before.body.recovery.pending,18);
+    assert.equal(commitment(x.db,c.id).completedCount,18);
+    assert.equal((await send(x.config.adminSocketPath,`/api/admin/collections/${d.id}/revoke`,{method:'POST',headers:x.admin})).status,200);
+    assert.equal((await send(x.config.adminSocketPath,'/api/admin/intake',{method:'PUT',headers:x.admin,body:JSON.stringify({closesAt:null})})).status,200);
+    failing=false;
+    for(let pass=0;pass<4;pass++) {
+      await recover();
+      assert.equal((await send(x.config.adminSocketPath,'/api/admin/collections',{headers:x.admin})).status,200);
+    }
+    const remaining=await send(x.config.adminSocketPath,'/api/admin/health',{headers:x.admin});
+    assert.equal(remaining.body.recovery.completionCleanup,1);
+    assert.equal(x.db.prepare('SELECT status FROM uploads WHERE id=?').get(partialId).status,'cancelled');
+    assert.equal(healthyCleanup,17);
+    first=undefined;
+    await recover();
+    const clear=await send(x.config.adminSocketPath,'/api/admin/health',{headers:x.admin});
+    assert.equal(clear.body.recovery.pending,0);
+    assert.equal(healthyCleanup,18);
+    await recover();assert.equal(healthyCleanup,18); // No rehash of healthy completed history.
+    assert.deepEqual({...commitment(x.db,c.id)},{completedBytes:0,reservedBytes:0,completedCount:18,reservedCount:0});
+  } finally {await x.close();}
+});
+
+test('scheduled recovery completes finalizing and late cleanup debt without guest traffic while intake and collection are closed',async()=>{
+  const x=await setup({recoveryIntervalMs:60});
+  try {
+    const c=await x.create('Closed recovery'),a=await x.unlock(c,'A');
+    const made=await x.post(c,a,5,'closed.txt');assert.equal(made.status,201);
+    const id=made.headers.location.split('/').at(-1),submit=x.storage.submit.bind(x.storage);
+    let publicationOutage=true,cleanupOutage=true;
+    x.storage.submit=(op,args,stream,ms)=>{
+      if((op==='finalize'&&publicationOutage)||(op==='cleanupCompletion'&&cleanupOutage)) {
+        const task=Promise.reject(Object.assign(new Error('fixture'),{code:'EIO'}));task.settled=task.catch(()=>{});return task;
+      }
+      return submit(op,args,stream,op==='cleanupCompletion'?1:ms);
+    };
+    assert.equal((await x.patch(made.headers.location,a,0,Buffer.from('abcde'))).status,204);
+    await waitFor(()=>Promise.resolve(x.db.prepare('SELECT error_code FROM uploads WHERE id=?').get(id)),r=>r.error_code==='STORAGE_ERROR','publication outage');
+    assert.equal((await send(x.config.adminSocketPath,`/api/admin/collections/${c.id}/revoke`,{method:'POST',headers:x.admin})).status,200);
+    assert.equal((await send(x.config.adminSocketPath,'/api/admin/intake',{method:'PUT',headers:x.admin,body:JSON.stringify({closesAt:null})})).status,200);
+    publicationOutage=false;
+    await waitFor(()=>Promise.resolve(x.db.prepare('SELECT * FROM uploads WHERE id=?').get(id)),r=>r.status==='completed'&&r.error_code==='CLEANUP_ERROR','scheduled publication');
+    const health=await send(x.config.adminSocketPath,'/api/admin/health',{headers:x.admin});
+    assert.equal(health.body.recovery.finalizing,0);assert.equal(health.body.recovery.completionCleanup,1);
+    assert.deepEqual({...commitment(x.db,c.id)},{completedBytes:5,reservedBytes:0,completedCount:1,reservedCount:0});
+    cleanupOutage=false;
+    const row=await waitFor(()=>Promise.resolve(x.db.prepare('SELECT * FROM uploads WHERE id=?').get(id)),r=>r.error_code===null,'scheduled actual cleanup settlement');
+    assert.equal(row.status,'completed');
+    assert.equal(readFileSync(join(x.root,row.storage_locator),'utf8'),'abcde');
+    assert.equal(existsSync(join(x.root,'partials',`${id}.json`)),false);
     assert.deepEqual({...commitment(x.db,c.id)},{completedBytes:5,reservedBytes:0,completedCount:1,reservedCount:0});
   } finally {await x.close();}
 });

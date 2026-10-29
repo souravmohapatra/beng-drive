@@ -4,6 +4,9 @@ import { immediate, commitment } from './collections.mjs';
 
 const cookieName='__Host-beng_session';
 const hash=value=>createHash('sha256').update(value).digest('hex');
+// Non-secret, stable per authorized session/collection grant: lets the browser
+// scope its reload-recovery metadata without exposing or trusting the credential.
+const scopeOf=id=>createHash('sha256').update(id).digest('hex').slice(0,32);
 const secret=()=>randomBytes(32).toString('base64url');
 const canonical=value=>typeof value==='string' && /^[A-Za-z0-9_-]{43}$/.test(value) && Buffer.from(value,'base64url').length===32 && Buffer.from(value,'base64url').toString('base64url')===value;
 const fail=(status,code,retryAfterSeconds,allow)=>{const e=new Error(code);e.status=status;e.code=code;if(retryAfterSeconds)e.retryAfterSeconds=retryAfterSeconds;if(allow)e.allow=allow;throw e;};
@@ -22,6 +25,18 @@ export function normalizeSourceIP(value='') {
     return ip;
   }
   return 'unknown';
+}
+const sourceHeader='cf-connecting-ip';
+export function sourceAddress(req,{trustSourceHeader=false}={}) {
+  if (!trustSourceHeader) return normalizeSourceIP(req.socket?.remoteAddress);
+  const raw=req.rawHeaders||[];
+  const values=[];
+  for (let i=0;i<raw.length;i+=2) if (raw[i].toLowerCase()===sourceHeader) values.push(raw[i+1]);
+  if (values.length!==1) return null;
+  const value=values[0];
+  if (typeof value!=='string' || value.length===0 || value.length>45 || value!==value.trim() || isIP(value)===0) return null;
+  const normalized=normalizeSourceIP(value);
+  return normalized==='unknown'?null:normalized;
 }
 function browserCookie(req) {
   const values=(req.headers.cookie||'').split(';').map(x=>x.trim()).filter(x=>x.startsWith(`${cookieName}=`));
@@ -70,8 +85,9 @@ function collectionSummary(db,c) {
 function sessionCookie(raw,expiryMs,at) {
   return `${cookieName}=${raw}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=${Math.max(1,Math.floor((expiryMs-at)/1000))}`;
 }
-export async function unlockGuest(db,req,config,token,{clock=Date.now}={}) {
-  const ip=normalizeSourceIP(req.socket?.remoteAddress);
+export async function unlockGuest(db,req,config,token,{clock=Date.now,trustSourceHeader=false}={}) {
+  const ip=sourceAddress(req,{trustSourceHeader});
+  if (ip===null) fail(403,'SOURCE_UNAVAILABLE');
   let body,problem;
   try {body=await readUnlockBody(req);} catch(e){if(!e.status)throw e;problem=e;}
   if (req.headers.origin!==config.publicOrigin) problem=problem||{status:403,code:'ORIGIN_REJECTED'};
@@ -113,10 +129,10 @@ export async function unlockGuest(db,req,config,token,{clock=Date.now}={}) {
     else db.prepare('INSERT INTO grants VALUES (?,?,?,?,?,?)').run(grantId,sessionHash,c.id,c.credential_version,body.displayName,c.expires_at);
     record(db,at,c.id,ip,false);
     const sessionExpiry=db.prepare('SELECT expires_at FROM browser_sessions WHERE token_hash=?').get(sessionHash).expires_at;
-    return {raw,csrf,sessionExpiry,summary:collectionSummary(db,c),displayName:old?.display_name||body.displayName};
+    return {raw,csrf,sessionExpiry,sessionScope:scopeOf(grantId),summary:collectionSummary(db,c),displayName:old?.display_name||body.displayName};
   });
   if (outcome.error) fail(outcome.error.status,outcome.error.code);
-  return {status:200,payload:{...outcome.summary,displayName:outcome.displayName,csrfToken:outcome.csrf},
+  return {status:200,payload:{...outcome.summary,displayName:outcome.displayName,csrfToken:outcome.csrf,sessionScope:outcome.sessionScope},
     headers:{'Set-Cookie':sessionCookie(outcome.raw,Date.parse(outcome.sessionExpiry),at)}};
 }
 export function authorizeGuest(db,req,config,token,{uploadId,mutation=false,clock=Date.now}={}) {
@@ -153,20 +169,25 @@ function pageQuery(url) {
   }
   return {limit,before};
 }
-function receipt(row) {return {id:row.id,originalName:row.original_name,declaredSize:row.declared_size,status:row.status,errorCode:row.error_code,createdAt:row.created_at,completedAt:row.completed_at};}
-export async function guestApi(req,config,db,url,{clock=Date.now}={}) {
+function receipt(row) {return {id:row.id,attemptId:row.attempt_id,originalName:row.original_name,declaredSize:row.declared_size,status:row.status,errorCode:row.error_code,createdAt:row.created_at,completedAt:row.completed_at};}
+export function limitsPayload(config) {
+  return { fileMaxBytes: config.limits.FILE_MAX_BYTES, chunkMaxBytes: config.limits.UPLOAD_CHUNK_MAX_BYTES,
+    sessionActiveTransfers: config.limits.SESSION_ACTIVE_TRANSFERS, uploadRequestBudgetSeconds: config.limits.UPLOAD_REQUEST_BUDGET_SECONDS };
+}
+export async function guestApi(req,config,db,url,{clock=Date.now,trustSourceHeader=false}={}) {
   if (!db) fail(503,'DATABASE_UNAVAILABLE');
   const match=/^\/api\/c\/([^/]+)\/(unlock|session|uploads)(?:\/([^/]+))?$/.exec(url.pathname);
   if (!match) fail(404,'NOT_FOUND');
   const [,token,action,id]=match;
   if (action==='unlock'&&!id) {
     if (req.method!=='POST') fail(405,'METHOD_NOT_ALLOWED',undefined,'POST');
-    return unlockGuest(db,req,config,token,{clock});
+    const result=await unlockGuest(db,req,config,token,{clock,trustSourceHeader});
+    return {...result,payload:{...result.payload,limits:limitsPayload(config)}};
   }
   if (action==='session'&&!id) {
     if (req.method!=='GET') fail(405,'METHOD_NOT_ALLOWED',undefined,'GET');
     const auth=authorizeGuest(db,req,config,token,{clock});
-    return {status:200,payload:{...auth.summary,displayName:auth.grant.display_name,csrfToken:auth.csrf}};
+    return {status:200,payload:{...auth.summary,displayName:auth.grant.display_name,csrfToken:auth.csrf,sessionScope:scopeOf(auth.grant.id),limits:limitsPayload(config)}};
   }
   if (action==='uploads') {
     if (req.method!=='GET') fail(405,'METHOD_NOT_ALLOWED',undefined,'GET');

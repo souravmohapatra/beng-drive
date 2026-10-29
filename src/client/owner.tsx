@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Alert, Confirm, Shell, api, bytes, problem } from './ui';
 
 type Collection = {
@@ -7,13 +7,24 @@ type Collection = {
 };
 type Activity = { id: string; originalName: string; declaredSize: number; displayName: string; status: string; errorCode: string | null };
 type Detail = Collection & { uploads: Activity[]; nextCursor: string | null };
-type Health = { storage: string; cleanup: { lastAttemptAt: string | null; lastSuccessAt: string | null; pending: number; overdue: number; errors: number; errorCode: string | null } };
+type Health = {
+  storage: string;
+  cleanup: { lastAttemptAt: string | null; lastSuccessAt: string | null; pending: number; overdue: number; errors: number; errorCode: string | null };
+  recovery: { pending: number; errors: number; finalizing: number; completionCleanup: number; partialRecovery: number; startupPending: boolean };
+};
 type OwnerSession = { csrfToken: string; publicOrigin: string };
 type Intake = { open: boolean; closesAt: string | null; serverNow: string };
 
 function localTime(value: string): string {
   const date = new Date(value);
   return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+}
+
+// Appending a page keeps previously shown rows in place and never repeats an identity,
+// even if a delayed response delivers an item already present.
+function uniqueById<T extends { id: string }>(previous: T[], items: T[]): T[] {
+  const seen = new Set(previous.map(item => item.id));
+  return [...previous, ...items.filter(item => !seen.has(item.id))];
 }
 
 function CollectionForm({ current, save, cancel, busy }: {
@@ -97,21 +108,53 @@ export function Owner() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [pageError, setPageError] = useState('');
+  const [activityLoading, setActivityLoading] = useState(false);
+  const [activityError, setActivityError] = useState('');
   const [busy, setBusy] = useState(false);
   const [form, setForm] = useState<'create' | 'edit' | null>(null);
   const [confirmation, setConfirmation] = useState<'rotate-key' | 'revoke' | null>(null);
   const [issued, setIssued] = useState<{ key: string; invitation: string; title: string } | null>(null);
   const base = '/api/admin/collections';
+  // A refresh or a newly opened collection invalidates every response that started
+  // earlier; a page response may only append while its cursor is still the live one.
+  const collectionsGeneration = useRef(0);
+  const cursorRef = useRef<string | null>(null);
+  const pageFlight = useRef(false);
+  const activityGeneration = useRef(0);
+  const activityCursorRef = useRef<string | null>(null);
+  const activityFlight = useRef(false);
 
   async function load(after?: string) {
-    setError('');
+    const more = after !== undefined;
+    const pageUrl = after === undefined ? base : `${base}?cursor=${encodeURIComponent(after)}`;
+    if (more) {
+      if (pageFlight.current || after !== cursorRef.current) return;
+      pageFlight.current = true;
+      setLoadingMore(true);
+    } else collectionsGeneration.current += 1;
+    const generation = collectionsGeneration.current;
+    setPageError('');
+    if (!more) setError('');
     try {
-      setIntake(await api<Intake>('/api/admin/intake'));
-      const page = await api<{ items: Collection[]; nextCursor: string | null }>(`${base}${after ? `?cursor=${encodeURIComponent(after)}` : ''}`);
-      setCollections(previous => after ? [...previous, ...page.items] : page.items); setCursor(page.nextCursor);
-      setHealth(await api<Health>('/api/admin/health'));
-    } catch (failure) { setError(problem(failure)); }
-    finally { setLoading(false); }
+      const page = await api<{ items: Collection[]; nextCursor: string | null }>(pageUrl);
+      if (generation !== collectionsGeneration.current || (more && after !== cursorRef.current)) return;
+      setCollections(previous => more ? uniqueById(previous, page.items) : page.items);
+      cursorRef.current = page.nextCursor;
+      setCursor(page.nextCursor);
+      if (!more) {
+        const [nextIntake, nextHealth] = await Promise.all([api<Intake>('/api/admin/intake'), api<Health>('/api/admin/health')]);
+        if (generation !== collectionsGeneration.current) return;
+        setIntake(nextIntake); setHealth(nextHealth);
+      }
+    } catch (failure) {
+      if (generation !== collectionsGeneration.current) return;
+      if (more) setPageError(problem(failure)); else setError(problem(failure));
+    } finally {
+      if (more) { pageFlight.current = false; setLoadingMore(false); }
+      else if (generation === collectionsGeneration.current) setLoading(false);
+    }
   }
 
   useEffect(() => {
@@ -124,20 +167,40 @@ export function Owner() {
   }, []);
 
   async function open(id: string, after?: string) {
-    setBusy(true); setError('');
+    const more = after !== undefined;
+    const detailUrl = after === undefined ? `${base}/${id}` : `${base}/${id}?cursor=${encodeURIComponent(after)}`;
+    if (more) {
+      if (activityFlight.current || after !== activityCursorRef.current || detail?.id !== id) return;
+      activityFlight.current = true;
+      setActivityLoading(true);
+    } else {
+      activityGeneration.current += 1;
+      setBusy(true);
+    }
+    const generation = activityGeneration.current;
+    setError(''); setActivityError('');
     try {
-      const next = await api<Detail>(`${base}/${id}${after ? `?cursor=${encodeURIComponent(after)}` : ''}`);
-      setDetail(previous => after && previous?.id === id ? { ...next, uploads: [...previous.uploads, ...next.uploads] } : next);
-      setForm(null);
-    } catch (failure) { setError(problem(failure)); }
-    finally { setBusy(false); }
+      const next = await api<Detail>(detailUrl);
+      if (generation !== activityGeneration.current || (more && after !== activityCursorRef.current)) return;
+      setDetail(previous => more && previous?.id === id ? { ...next, uploads: uniqueById(previous.uploads, next.uploads) } : next);
+      activityCursorRef.current = next.nextCursor;
+      if (!more) setForm(null);
+    } catch (failure) {
+      if (generation !== activityGeneration.current) return;
+      if (more) setActivityError(problem(failure)); else setError(problem(failure));
+    } finally {
+      if (more) { activityFlight.current = false; setActivityLoading(false); }
+      else setBusy(false);
+    }
   }
 
   async function mutate<T>(path: string, method: string, data?: Record<string, string | number | null>): Promise<T> {
-    // Refresh immediately before a mutation: the owner's CSRF token rotates across tabs.
+    // Refresh immediately before a mutation. Reads return the stable per-session token, so
+    // an overlapping tab cannot invalidate this write. A stable per-action ID
+    // also rejects transparent browser resends after an ambiguous response.
     const session = await api<OwnerSession>('/api/admin/session');
     setOrigin(session.publicOrigin);
-    return api<T>(path, { method, headers: { 'X-CSRF-Token': session.csrfToken, 'Content-Type': 'application/json' },
+    return api<T>(path, { method, headers: { 'X-CSRF-Token': session.csrfToken, 'X-Action-Id': crypto.randomUUID().replaceAll('-', ''), 'Content-Type': 'application/json' },
       body: data ? JSON.stringify(data) : undefined });
   }
 
@@ -199,9 +262,13 @@ export function Owner() {
     </section>}
     {health && <section className="summary-card health-panel" aria-labelledby="health-title"><h2 id="health-title">Storage: {health.storage}</h2>
       <p>{health.storage === 'busy' ? 'Transfers or recovery are in progress. New admission may need a retry.' : health.storage === 'available' ? 'Storage checks are passing.' : 'New uploads cannot be safely admitted. Check the mount and storage service.'}</p>
-      <p>Cleanup: {health.cleanup.pending} pending · {health.cleanup.overdue} overdue · {health.cleanup.errors} errors</p>
+      <p>Partial deletion: {health.cleanup.pending} pending · {health.cleanup.overdue} overdue · {health.cleanup.errors} errors</p>
       <p>Last successful cleanup: {health.cleanup.lastSuccessAt ? new Date(health.cleanup.lastSuccessAt).toLocaleString() : 'Not yet confirmed'}</p>
       {health.cleanup.errorCode && <p className="field-error">{health.cleanup.errorCode} — inspect the scoped cleanup procedure; never delete completed files.</p>}
+      <p>Upload recovery: {health.recovery.pending} pending · {health.recovery.errors} errors</p>
+      <p>{health.recovery.finalizing} waiting for saved confirmation · {health.recovery.completionCleanup} saved files awaiting temporary-metadata cleanup · {health.recovery.partialRecovery} partial uploads needing reconciliation</p>
+      {health.recovery.startupPending && <p role="status">Startup recovery is protecting uploads. Private owner controls remain available.</p>}
+      {health.recovery.pending > 0 && <p className="product-note">Recovery retries automatically when storage and capacity are available, even while intake is closed. Saved files remain saved. Do not delete completed files to clear maintenance debt.</p>}
       <button className="text-button" onClick={() => void load()}>Refresh storage and collections</button></section>}
     {loading ? <p role="status">Loading collections…</p> : form ? <CollectionForm key={form + (detail?.id || '')} current={form === 'edit' ? detail : null} busy={busy} save={data => void save(data)} cancel={() => setForm(null)} /> : detail ? <>
       <div className="button-row"><button className="text-button" onClick={() => { setDetail(null); setIssued(null); }}>Back to collections</button>
@@ -220,14 +287,20 @@ export function Owner() {
       {!detail.uploads.length && <p className="notice">No uploads yet. Share the link and key separately to invite someone.</p>}
       <ul className="receipt-list activity-list">{detail.uploads.map(upload => <li className="receipt-row" key={upload.id}><div><strong>{upload.originalName}</strong>
         <p>{upload.displayName} · {bytes(upload.declaredSize)}</p>{upload.errorCode && <p className="field-error">{upload.errorCode}</p>}</div><strong>{upload.status}</strong></li>)}</ul>
-      {detail.nextCursor && <button className="secondary" disabled={busy} onClick={() => void open(detail.id, detail.nextCursor!)}>More uploads</button>}
+      {activityLoading && <p className="product-note" role="status" aria-live="polite">Loading more upload activity…</p>}
+      {activityError && <><Alert message={activityError} />
+        {detail.nextCursor && <button className="secondary" disabled={activityLoading} onClick={() => void open(detail.id, detail.nextCursor!)}>Try loading more uploads again</button>}</>}
+      {detail.nextCursor && !activityError && <button className="secondary" disabled={busy || activityLoading} aria-busy={activityLoading} onClick={() => void open(detail.id, detail.nextCursor!)}>More uploads</button>}
     </> : <>
       {!collections.length && <div className="surface"><h2>Make space for a new collection.</h2><p>Create an invitation, then share its link and key separately.</p></div>}
       <ul className="collection-list">{collections.map(collection => <li className="surface" key={collection.id}>
         <div className="section-head"><h2>{collection.title}</h2><span className="pill">{collection.state}</span></div>
         <p>Expires {new Date(collection.expiresAt).toLocaleString()}</p><p>{collection.completedCount} saved · {bytes(collection.completedBytes)} of {bytes(collection.allowance)}</p>
         <button className="text-button" disabled={busy} onClick={() => { setIssued(null); void open(collection.id); }}>Open collection</button></li>)}</ul>
-      {cursor && <button className="secondary" disabled={busy} onClick={() => void load(cursor)}>More collections</button>}
+      {loadingMore && <p className="product-note" role="status" aria-live="polite">Loading more collections…</p>}
+      {pageError && <><Alert message={pageError} />
+        {cursor && <button className="secondary" disabled={loadingMore} onClick={() => void load(cursor)}>Try loading more collections again</button>}</>}
+      {cursor && !pageError && <button className="secondary" disabled={busy || loadingMore} aria-busy={loadingMore} onClick={() => void load(cursor)}>More collections</button>}
     </>}
     {confirmation && <Confirm title={confirmation === 'rotate-key' ? 'Replace this collection key?' : 'Revoke this collection?'} busy={busy} close={() => setConfirmation(null)} confirm={() => void confirm()}>
       <p>{confirmation === 'rotate-key' ? 'Existing guest sessions stop working on their next request. Save the replacement key when it appears.' : 'Guests lose access on their next request. This cannot be undone. Completed files are retained.'}</p>
